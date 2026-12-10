@@ -35,13 +35,14 @@ jobs:
           NDK="${ANDROID_NDK_LATEST_HOME:-/usr/local/lib/android/sdk/ndk-bundle}"
           TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "Using NDK at: $NDK"
+          mkdir -p /tmp/empty-pkgconfig
           cat > android-aarch64.ini <<EOF
           [binaries]
           c = '$TOOLCHAIN/aarch64-linux-android29-clang'
           cpp = '$TOOLCHAIN/aarch64-linux-android29-clang++'
           ar = '$TOOLCHAIN/llvm-ar'
           strip = '$TOOLCHAIN/llvm-strip'
-          pkg-config = 'false'
+          pkg-config = '/usr/bin/pkg-config'
 
           [host_machine]
           system = 'android'
@@ -51,6 +52,8 @@ jobs:
           EOF
 
       - name: Cross-compile libvulkan_panfrost.so
+        env:
+          PKG_CONFIG_LIBDIR: /tmp/empty-pkgconfig
         run: |
           OPT_FILE="work/mesa/meson.options"
           [ -f "$OPT_FILE" ] || OPT_FILE="work/mesa/meson_options.txt"
@@ -64,8 +67,19 @@ jobs:
           fi
           echo "Detected kbase Meson flag: $KMD_FLAG"
 
+          if [ ! -f work/mesa/subprojects/libdrm.wrap ]; then
+            cat > work/mesa/subprojects/libdrm.wrap <<'EOF'
+          [wrap-file]
+          directory = drm-libdrm-2.4.125
+          source_url = https://gitlab.freedesktop.org/mesa/drm/-/archive/libdrm-2.4.125/drm-libdrm-2.4.125.tar.gz
+          source_filename = drm-libdrm-2.4.125.tar.gz
+          source_hash = 45047d646427262695f206f4e456404231637c132d03242561784e82112a5d54
+          EOF
+          fi
+
           meson setup build-android work/mesa \
             --cross-file android-aarch64.ini \
+            --force-fallback-for=libdrm \
             -Dplatforms=android \
             -Dandroid-stub=true \
             -Dgallium-drivers= \
@@ -83,9 +97,27 @@ jobs:
             -Dlmsensors=disabled \
             -Dzstd=disabled \
             -Dxlib-lease=disabled \
+            -Dxmlconfig=disabled \
+            -Dlibdrm:default_library=static \
+            -Dlibdrm:intel=disabled \
+            -Dlibdrm:radeon=disabled \
+            -Dlibdrm:amdgpu=disabled \
+            -Dlibdrm:nouveau=disabled \
+            -Dlibdrm:vmwgfx=disabled \
+            -Dlibdrm:omap=disabled \
+            -Dlibdrm:exynos=disabled \
+            -Dlibdrm:freedreno=disabled \
+            -Dlibdrm:tegra=disabled \
+            -Dlibdrm:vc4=disabled \
+            -Dlibdrm:etnaviv=disabled \
+            -Dlibdrm:valgrind=disabled \
+            -Dlibdrm:man-pages=disabled \
+            -Dlibdrm:tests=false \
             -Dbuildtype=release \
             -Dstrip=true
+
           ninja -C build-android src/panfrost/vulkan/libvulkan_panfrost.so
+          readelf -d build-android/src/panfrost/vulkan/libvulkan_panfrost.so | grep NEEDED || true
 
       - name: Package AdrenoTools driver ZIP
         run: |
