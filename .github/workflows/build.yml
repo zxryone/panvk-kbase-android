@@ -19,6 +19,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build python3-mako python3-yaml \
             glslang-tools bison flex pkg-config zip unzip \
+            libdrm-dev libspirv-tools-dev \
             clang-18 libclang-18-dev libclc-18-dev libllvmspirvlib-18-dev llvm-18-dev
 
       - name: Fetch exact Mesa
@@ -29,6 +30,40 @@ jobs:
 
       - name: Inject Mali-G77 fixes and /sdcard/Download/panvklogs logger
         run: python3 scripts/apply_g77_fixes.py
+
+      - name: Build host mesa_clc and panfrost_compile tools
+        run: |
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          OPT_FILE="work/mesa/meson.options"
+          [ -f "$OPT_FILE" ] || OPT_FILE="work/mesa/meson_options.txt"
+
+          HOST_CLC_FLAGS=""
+          grep -q "'mesa-clc'" "$OPT_FILE" && HOST_CLC_FLAGS="$HOST_CLC_FLAGS -Dmesa-clc=enabled"
+          grep -q "'install-mesa-clc'" "$OPT_FILE" && HOST_CLC_FLAGS="$HOST_CLC_FLAGS -Dinstall-mesa-clc=true"
+          grep -q "'precomp-compiler'" "$OPT_FILE" && HOST_CLC_FLAGS="$HOST_CLC_FLAGS -Dprecomp-compiler=enabled"
+          grep -q "'install-precomp-compiler'" "$OPT_FILE" && HOST_CLC_FLAGS="$HOST_CLC_FLAGS -Dinstall-precomp-compiler=true"
+
+          meson setup build-host work/mesa \
+            --prefix=/tmp/host-tools \
+            -Dplatforms= \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=panfrost \
+            $HOST_CLC_FLAGS \
+            -Dopengl=false \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dvalgrind=disabled \
+            -Dlibunwind=disabled \
+            -Dlmsensors=disabled \
+            -Dzstd=disabled \
+            -Dxlib-lease=disabled \
+            -Dxmlconfig=disabled \
+            -Dbuildtype=release
+
+          ninja -C build-host install
+          ls -la /tmp/host-tools/bin
 
       - name: Configure Android arm64 Meson cross-file
         run: |
@@ -83,8 +118,10 @@ jobs:
         env:
           PKG_CONFIG_LIBDIR: /tmp/android-deps/lib/pkgconfig
         run: |
+          export PATH="/tmp/host-tools/bin:$PATH"
           OPT_FILE="work/mesa/meson.options"
           [ -f "$OPT_FILE" ] || OPT_FILE="work/mesa/meson_options.txt"
+
           KMD_FLAG=""
           if grep -q "'panfrost-kmds'" "$OPT_FILE"; then
             KMD_FLAG="-Dpanfrost-kmds=kbase"
@@ -93,7 +130,12 @@ jobs:
           elif grep -q "'panfrost-kmod'" "$OPT_FILE"; then
             KMD_FLAG="-Dpanfrost-kmod=kbase"
           fi
-          echo "Detected kbase Meson flag: $KMD_FLAG"
+
+          CROSS_CLC_FLAGS=""
+          grep -q "'mesa-clc'" "$OPT_FILE" && CROSS_CLC_FLAGS="$CROSS_CLC_FLAGS -Dmesa-clc=system"
+          grep -q "'precomp-compiler'" "$OPT_FILE" && CROSS_CLC_FLAGS="$CROSS_CLC_FLAGS -Dprecomp-compiler=system"
+
+          echo "Detected flags: $KMD_FLAG $CROSS_CLC_FLAGS"
 
           meson setup build-android work/mesa \
             --cross-file android-aarch64.ini \
@@ -102,6 +144,7 @@ jobs:
             -Dgallium-drivers= \
             -Dvulkan-drivers=panfrost \
             $KMD_FLAG \
+            $CROSS_CLC_FLAGS \
             -Dopengl=false \
             -Degl=disabled \
             -Dglx=disabled \
