@@ -1,21 +1,98 @@
 name: build
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - name: Verify sources.lock pinned
         run: python3 -c "import json;d=json.load(open('sources.lock'));assert len(d['mesaCommit'])==40,d"
+
+      - name: Install host and cross-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build python3-mako python3-yaml \
+            glslang-tools bison flex pkg-config zip unzip \
+            clang-18 libclang-18-dev libclc-18-dev libllvmspirvlib-18-dev llvm-18-dev
+
       - name: Fetch exact Mesa
         run: ./scripts/fetch-mesa.sh
-      - name: Verify patch applicability (g615-v11-csf)
-        run: ./scripts/apply-patches.sh --profile g615-v11-csf
-      - name: Capture upstream matrix
-        run: python3 scripts/capture-matrix.py --mesa work/mesa --out dist/matrix-g615-v11-csf
-      - name: Static validate later (device gates run on Poco)
-        run: echo "CI produces dev artifact only; hardware validation on Poco required for beta+"
-      - uses: actions/upload-artifact@v4
+
+      - name: Apply repo patches for Mali-G77 (v9 JM / universal)
+        run: |
+          if ls profiles/universal* >/dev/null 2>&1; then
+            PROFILE="universal"
+          elif ls profiles/jm-v9* >/dev/null 2>&1; then
+            PROFILE="jm-v9"
+          else
+            PROFILE="g615-v11-csf"
+          fi
+          echo "Using patch profile: $PROFILE"
+          ./scripts/apply-patches.sh --profile "$PROFILE"
+
+      - name: Inject Mali-G77 fixes and /sdcard/Download/panvklogs logger
+        run: python3 scripts/apply_g77_fixes.py
+
+      - name: Configure Android arm64 Meson cross-file
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-/usr/local/lib/android/sdk/ndk-bundle}"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using NDK at: $NDK"
+          cat > android-aarch64.ini <<EOF
+          [binaries]
+          c = '$TOOLCHAIN/aarch64-linux-android29-clang'
+          cpp = '$TOOLCHAIN/aarch64-linux-android29-clang++'
+          ar = '$TOOLCHAIN/llvm-ar'
+          strip = '$TOOLCHAIN/llvm-strip'
+          pkg-config = 'false'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+
+      - name: Cross-compile libvulkan_panfrost.so
+        run: |
+          meson setup build-android work/mesa \
+            --cross-file android-aarch64.ini \
+            -Dplatforms=android \
+            -Dandroid-stub=true \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=panfrost \
+            -Dpanfrost-kmod=kbase \
+            -Dbuildtype=release \
+            -Dstrip=true
+          ninja -C build-android src/panfrost/vulkan/libvulkan_panfrost.so
+
+      - name: Package AdrenoTools driver ZIP
+        run: |
+          mkdir -p dist/pkg
+          cp build-android/src/panfrost/vulkan/libvulkan_panfrost.so dist/pkg/libvulkan_panfrost.so
+          cat > dist/pkg/meta.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "name": "Mesa PanVK 26.3.0-devel (G77 Fix + FileLog)",
+            "description": "Mali-G77 v9 JM + SELinux Gralloc fallback + /sdcard/Download/panvklogs logger",
+            "author": "zxryone",
+            "packageVersion": "1.0.0",
+            "vendor": "Mesa",
+            "driverVersion": "26.3.0-devel",
+            "minApi": 29,
+            "libraryName": "libvulkan_panfrost.so"
+          }
+          EOF
+          (cd dist/pkg && zip -9 ../panvk-g77-filelog-adrenotools.zip libvulkan_panfrost.so meta.json)
+
+      - name: Upload AdrenoTools driver artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: matrix
-          path: dist/matrix-g615-v11-csf/
+          name: panvk-g77-filelog-adrenotools
+          path: dist/panvk-g77-filelog-adrenotools.zip
