@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import os
 import re
 import sys
 from pathlib import Path
@@ -168,7 +167,7 @@ read_process_and_package_name(void)
       else if (c == ':' || c == '/')
          g_log.proc_name[j++] = '_';
    }
-   g_log.proc_name[j ? j : 0] = '\0';
+   g_log.proc_name[j] = '\0';
    if (j == 0)
       snprintf(g_log.proc_name, sizeof(g_log.proc_name), "unknown");
 }
@@ -500,44 +499,43 @@ def patch_file(rel: str, fn):
     p = MESA / rel
     if not p.exists():
         print(f"[WARN] Skipping missing file {p}")
-        return
+        return False
     orig = p.read_text(encoding="utf-8")
     updated = fn(orig)
     if updated != orig:
         p.write_text(updated, encoding="utf-8")
         print(f"[OK] Patched {p}")
-    else:
-        print(f"[INFO] No change needed in {p}")
+        return True
+    print(f"[INFO] No change needed in {p}")
+    return False
 
 def main():
     if not MESA.exists():
         print("ERROR: work/mesa not found", file=sys.stderr)
         sys.exit(1)
 
-    # 1. Install persistent file logger and register in meson.build
+    # 1. Install persistent file logger and register in src/panfrost/vulkan/meson.build
     write_file("src/panfrost/vulkan/panvk_file_log.h", FILE_LOG_H)
     write_file("src/panfrost/vulkan/panvk_file_log.c", FILE_LOG_C)
 
     def add_to_meson(src: str) -> str:
         if "panvk_file_log.c" in src:
             return src
-        return src.replace("'panvk_device.c',", "'panvk_device.c',\n  'panvk_file_log.c',\n  'panvk_file_log.h',", 1)
+        return re.sub(
+            r'(libpanvk_files\s*=\s*files\s*\()',
+            r"\1\n  'panvk_file_log.c',\n  'panvk_file_log.h',",
+            src,
+            count=1
+        )
 
     patch_file("src/panfrost/vulkan/meson.build", add_to_meson)
 
-    # 2. Fix [P0A-V19-FULLPLANE] SELinux IMapper failure (-95 / -EOPNOTSUPP) across u_gralloc
-    for p in (MESA / "src/util/u_gralloc").rglob("*"):
-        if p.is_file() and p.suffix in {".c", ".cpp", ".h"}:
-            txt = p.read_text(encoding="utf-8", errors="ignore")
-            if "P0A-V19-FULLPLANE" in txt:
-                rel = str(p.relative_to(MESA))
-                def fix_gralloc(s: str) -> str:
-                    if "panvk_selinux_fallback_layout" in s:
-                        return s
-                    helper = r'''
-#include <android/hardware_buffer.h>
-#include <cutils/native_handle.h>
-#include <drm/drm_fourcc.h>
+    # 2. Fix [P0A-V19-FULLPLANE] SELinux IMapper failure (-95) in u_gralloc_fallback.c
+    def fix_gralloc(s: str) -> str:
+        if "panvk_selinux_fallback_layout" in s:
+            return s
+        helper = r'''
+#include "drm-uapi/drm_fourcc.h"
 
 static int
 panvk_selinux_fallback_layout(const struct u_gralloc_buffer_handle *hnd,
@@ -546,26 +544,25 @@ panvk_selinux_fallback_layout(const struct u_gralloc_buffer_handle *hnd,
    if (!hnd || !hnd->handle || !out)
       return -EINVAL;
    const native_handle_t *nh = hnd->handle;
-   if (nh->numFds < 1)
+   if (nh->numFds < 1 || hnd->width == 0 || hnd->height == 0)
       return -EINVAL;
-   AHardwareBuffer_Desc desc = {0};
-   if (hnd->ahb) {
-      AHardwareBuffer_describe(hnd->ahb, &desc);
-   } else {
-      desc.width = hnd->width;
-      desc.height = hnd->height;
-      desc.format = hnd->hal_format;
-      desc.stride = hnd->stride ? hnd->stride : hnd->width;
-   }
-   if (desc.width == 0 || desc.height == 0)
-      return -EINVAL;
-   uint32_t bpp = (desc.format == 4) ? 2u : (desc.format == 0x16 ? 8u : 4u);
+
+   uint32_t bpp = 4u;
    uint32_t fourcc = DRM_FORMAT_ABGR8888;
-   if (desc.format == 2) fourcc = DRM_FORMAT_XBGR8888;
-   else if (desc.format == 4) fourcc = DRM_FORMAT_RGB565;
-   else if (desc.format == 5) fourcc = DRM_FORMAT_ARGB8888;
-   else if (desc.format == 0x2b) fourcc = DRM_FORMAT_ABGR2101010;
-   uint32_t px_stride = desc.stride >= desc.width ? desc.stride : ((desc.width + 15u) & ~15u);
+   switch (hnd->hal_format) {
+   case 1: fourcc = DRM_FORMAT_ABGR8888; bpp = 4u; break;
+   case 2: fourcc = DRM_FORMAT_XBGR8888; bpp = 4u; break;
+   case 3: fourcc = DRM_FORMAT_BGR888;   bpp = 3u; break;
+   case 4: fourcc = DRM_FORMAT_RGB565;   bpp = 2u; break;
+   case 5: fourcc = DRM_FORMAT_ARGB8888; bpp = 4u; break;
+   case 0x16: fourcc = DRM_FORMAT_ABGR16161616F; bpp = 8u; break;
+   case 0x2b: fourcc = DRM_FORMAT_ABGR2101010;   bpp = 4u; break;
+   default: fourcc = DRM_FORMAT_ABGR8888; bpp = 4u; break;
+   }
+
+   uint32_t px_stride = (uint32_t)hnd->pixel_stride >= hnd->width
+                        ? (uint32_t)hnd->pixel_stride
+                        : ((hnd->width + 15u) & ~15u);
    memset(out, 0, sizeof(*out));
    out->drm_fourcc = fourcc;
    out->num_planes = 1;
@@ -574,27 +571,27 @@ panvk_selinux_fallback_layout(const struct u_gralloc_buffer_handle *hnd,
    out->offsets[0] = 0;
    out->modifier = DRM_FORMAT_MOD_LINEAR;
    mesa_logi("[P0A-V19-FULLPLANE] SELinux fallback layout: %ux%u fmt=0x%x stride=%u mod=LINEAR",
-             desc.width, desc.height, desc.format, out->strides[0]);
+             hnd->width, hnd->height, hnd->hal_format, out->strides[0]);
    return 0;
 }
 '''
-                    s = helper + "\n" + s
-                    s = re.sub(
-                        r'mesa_loge\([^\)]*P0A-V19-FULLPLANE[^\)]*\);\s*return\s+([^;]+);',
-                        r'if (panvk_selinux_fallback_layout(hnd, out) == 0) return 0;\n      mesa_loge("[P0A-V19-FULLPLANE] fallback failed");\n      return \1;',
-                        s
-                    )
-                    return s
-                patch_file(rel, fix_gralloc)
-
-    # 3. Expand push descriptor capacity (fix 3680-byte heap OOB on 32 combined image samplers)
-    def fix_push_hdr(s: str) -> str:
-        return re.sub(
-            r'struct panvk_descriptor descriptors\[MAX_PUSH_DESCRIPTORS\];',
-            'struct panvk_descriptor descriptors[MAX_PUSH_DESCRIPTORS * 4];',
+        s = helper + "\n" + s
+        s = re.sub(
+            r'mesa_loge\([^\)]*P0A-V19-FULLPLANE[^\)]*\);\s*return\s+([^;]+);',
+            r'{ if (panvk_selinux_fallback_layout(hnd, out) == 0) return 0;\n        mesa_loge("[P0A-V19-FULLPLANE] fallback failed");\n        return \1; }',
             s
         )
-    patch_file("src/panfrost/vulkan/panvk_descriptor_set.h", fix_push_hdr)
+        return s
+
+    patch_file("src/util/u_gralloc/u_gralloc_fallback.c", fix_gralloc)
+
+    # 3. Expand push descriptor capacity across panvk headers/sources (fix 3680B heap OOB)
+    for p in (MESA / "src/panfrost/vulkan").rglob("*"):
+        if p.is_file() and p.suffix in {".c", ".h"}:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            if "MAX_PUSH_DESCRIPTORS" in txt and "[MAX_PUSH_DESCRIPTORS]" in txt:
+                rel = str(p.relative_to(MESA))
+                patch_file(rel, lambda s: s.replace("[MAX_PUSH_DESCRIPTORS]", "[MAX_PUSH_DESCRIPTORS * 4]"))
 
     # 4. Reference-count nested vkMapMemory (compat.nested_map)
     def fix_mem_hdr(s: str) -> str:
@@ -629,27 +626,30 @@ panvk_selinux_fallback_layout(const struct u_gralloc_buffer_handle *hnd,
             1
         )
         s = s.replace(
-          "pan_kmod_bo_munmap(mem->bo, mem->host_ptr, pan_kmod_bo_size(mem->bo));",
+            "pan_kmod_bo_munmap(mem->bo, mem->host_ptr, pan_kmod_bo_size(mem->bo));",
             "if (mem->map_count > 0 && --mem->map_count == 0 && mem->host_ptr != NULL) {\n      pan_kmod_bo_munmap(mem->bo, mem->host_ptr, pan_kmod_bo_size(mem->bo));\n      mem->host_ptr = NULL;\n   }",
             1
         )
         return s
     patch_file("src/panfrost/vulkan/panvk_device_memory.c", fix_mem_src)
 
-    # 5. Keep helper lanes alive across TLS spills when derivatives are present
-    def fix_spill(s: str) -> str:
-        if "no_early_helper_kill" in s or "bi_lower_spill" not in s:
-            return s
-        return re.sub(
-            r'(bi_lower_spill\(bi_context \*ctx\)\s*\{)',
-            r'\1\n   if (ctx->stage == MESA_SHADER_FRAGMENT)\n      ctx->inputs->no_early_helper_kill = true;',
-            s,
-            count=1
-        )
-    patch_file("src/panfrost/compiler/bi_lower_spill.c", fix_spill)
+    # 5. Keep helper lanes alive across register spills when derivatives are present
+    for p in (MESA / "src/panfrost").rglob("*.c"):
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        if "bi_lower_spill(" in txt:
+            rel = str(p.relative_to(MESA))
+            def fix_spill(s: str) -> str:
+                if "no_early_helper_kill" in s:
+                    return s
+                return re.sub(
+                    r'(bi_lower_spill\(bi_context \*ctx\)\s*\{)',
+                    r'\1\n   if (ctx->stage == MESA_SHADER_FRAGMENT)\n      ctx->inputs->no_early_helper_kill = true;',
+                    s,
+                    count=1
+                )
+            patch_file(rel, fix_spill)
 
     print("[DONE] All Mali-G77 fixes and file logger injected.")
 
 if __name__ == "__main__":
     main()
-  
