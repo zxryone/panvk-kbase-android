@@ -35,7 +35,7 @@ jobs:
           NDK="${ANDROID_NDK_LATEST_HOME:-/usr/local/lib/android/sdk/ndk-bundle}"
           TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "Using NDK at: $NDK"
-          mkdir -p /tmp/empty-pkgconfig
+          mkdir -p /tmp/android-deps/lib/pkgconfig
           cat > android-aarch64.ini <<EOF
           [binaries]
           c = '$TOOLCHAIN/aarch64-linux-android29-clang'
@@ -51,9 +51,37 @@ jobs:
           endian = 'little'
           EOF
 
+      - name: Cross-compile static libdrm for Android arm64
+        env:
+          PKG_CONFIG_LIBDIR: /tmp/android-deps/lib/pkgconfig
+        run: |
+          git clone --depth 1 --branch libdrm-2.4.125 https://gitlab.freedesktop.org/mesa/drm.git work/libdrm
+          meson setup build-libdrm work/libdrm \
+            --cross-file android-aarch64.ini \
+            --prefix=/tmp/android-deps \
+            --libdir=lib \
+            --default-library=static \
+            -Dintel=disabled \
+            -Dradeon=disabled \
+            -Damdgpu=disabled \
+            -Dnouveau=disabled \
+            -Dvmwgfx=disabled \
+            -Domap=disabled \
+            -Dexynos=disabled \
+            -Dfreedreno=disabled \
+            -Dtegra=disabled \
+            -Dvc4=disabled \
+            -Detnaviv=disabled \
+            -Dvalgrind=disabled \
+            -Dman-pages=disabled \
+            -Dcairo-tests=disabled \
+            -Dtests=false \
+            -Dudev=false
+          ninja -C build-libdrm install
+
       - name: Cross-compile libvulkan_panfrost.so
         env:
-          PKG_CONFIG_LIBDIR: /tmp/empty-pkgconfig
+          PKG_CONFIG_LIBDIR: /tmp/android-deps/lib/pkgconfig
         run: |
           OPT_FILE="work/mesa/meson.options"
           [ -f "$OPT_FILE" ] || OPT_FILE="work/mesa/meson_options.txt"
@@ -67,19 +95,8 @@ jobs:
           fi
           echo "Detected kbase Meson flag: $KMD_FLAG"
 
-          cat > work/mesa/subprojects/libdrm.wrap <<'EOF'
-          [wrap-git]
-          url = https://gitlab.freedesktop.org/mesa/drm.git
-          revision = libdrm-2.4.125
-          depth = 1
-
-          [provide]
-          libdrm = ext_libdrm
-          EOF
-
           meson setup build-android work/mesa \
             --cross-file android-aarch64.ini \
-            --force-fallback-for=libdrm \
             -Dplatforms=android \
             -Dandroid-stub=true \
             -Dgallium-drivers= \
@@ -90,7 +107,6 @@ jobs:
             -Dglx=disabled \
             -Dgles1=disabled \
             -Dgles2=disabled \
-            -Dshared-glapi=disabled \
             -Dllvm=disabled \
             -Dvalgrind=disabled \
             -Dlibunwind=disabled \
@@ -98,22 +114,6 @@ jobs:
             -Dzstd=disabled \
             -Dxlib-lease=disabled \
             -Dxmlconfig=disabled \
-            -Dlibdrm:default_library=static \
-            -Dlibdrm:intel=disabled \
-            -Dlibdrm:radeon=disabled \
-            -Dlibdrm:amdgpu=disabled \
-            -Dlibdrm:nouveau=disabled \
-            -Dlibdrm:vmwgfx=disabled \
-            -Dlibdrm:omap=disabled \
-            -Dlibdrm:exynos=disabled \
-            -Dlibdrm:freedreno=disabled \
-            -Dlibdrm:tegra=disabled \
-            -Dlibdrm:vc4=disabled \
-            -Dlibdrm:etnaviv=disabled \
-            -Dlibdrm:valgrind=disabled \
-            -Dlibdrm:man-pages=disabled \
-            -Dlibdrm:cairo-tests=disabled \
-            -Dlibdrm:tests=false \
             -Dbuildtype=release \
             -Dstrip=true
 
