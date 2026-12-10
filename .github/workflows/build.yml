@@ -19,8 +19,20 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build python3-mako python3-yaml \
             glslang-tools bison flex pkg-config zip unzip \
-            libdrm-dev libspirv-tools-dev \
-            clang-18 libclang-18-dev libclc-18-dev libllvmspirvlib-18-dev llvm-18-dev
+            libdrm-dev libelf-dev zlib1g-dev spirv-tools \
+            clang libclang-dev libclc-dev llvm-dev
+
+          LLVM_VER=$(llvm-config --version | cut -d. -f1)
+          echo "Detected default LLVM version: $LLVM_VER"
+          if apt-cache show "libllvmspirvlib-${LLVM_VER}-dev" >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends "libllvmspirvlib-${LLVM_VER}-dev"
+          else
+            ALT_VER=$(apt-cache search --names-only '^libllvmspirvlib-[0-9]+-dev$' | sed -E 's/^libllvmspirvlib-([0-9]+)-dev.*/\1/' | sort -V | tail -n1)
+            echo "Falling back to LLVM version: $ALT_VER"
+            sudo apt-get install -y --no-install-recommends \
+              "clang-${ALT_VER}" "libclang-${ALT_VER}-dev" "libclc-${ALT_VER}-dev" "libllvmspirvlib-${ALT_VER}-dev" "llvm-${ALT_VER}-dev"
+            echo "/usr/lib/llvm-${ALT_VER}/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Fetch exact Mesa
         run: ./scripts/fetch-mesa.sh
@@ -33,7 +45,6 @@ jobs:
 
       - name: Build host mesa_clc and panfrost_compile tools
         run: |
-          export PATH="/usr/lib/llvm-18/bin:$PATH"
           OPT_FILE="work/mesa/meson.options"
           [ -f "$OPT_FILE" ] || OPT_FILE="work/mesa/meson_options.txt"
 
