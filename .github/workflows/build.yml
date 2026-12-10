@@ -19,19 +19,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build python3-mako python3-yaml \
             glslang-tools bison flex pkg-config zip unzip \
-            libdrm-dev libelf-dev zlib1g-dev spirv-tools \
-            clang libclang-dev libclc-dev llvm-dev
+            libdrm-dev libelf-dev zlib1g-dev spirv-tools llvm-dev
 
           LLVM_VER=$(llvm-config --version | cut -d. -f1)
           echo "Detected default LLVM version: $LLVM_VER"
-          if apt-cache show "libllvmspirvlib-${LLVM_VER}-dev" >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends "libllvmspirvlib-${LLVM_VER}-dev"
-          else
-            ALT_VER=$(apt-cache search --names-only '^libllvmspirvlib-[0-9]+-dev$' | sed -E 's/^libllvmspirvlib-([0-9]+)-dev.*/\1/' | sort -V | tail -n1)
-            echo "Falling back to LLVM version: $ALT_VER"
+          if apt-cache show "libllvmspirvlib-${LLVM_VER}-dev" >/dev/null 2>&1 && apt-cache show "libclc-${LLVM_VER}-dev" >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends \
-              "clang-${ALT_VER}" "libclang-${ALT_VER}-dev" "libclc-${ALT_VER}-dev" "libllvmspirvlib-${ALT_VER}-dev" "llvm-${ALT_VER}-dev"
-            echo "/usr/lib/llvm-${ALT_VER}/bin" >> "$GITHUB_PATH"
+              "clang-${LLVM_VER}" "libclang-${LLVM_VER}-dev" "libclc-${LLVM_VER}-dev" "libllvmspirvlib-${LLVM_VER}-dev" "llvm-${LLVM_VER}-dev"
+          else
+            echo "Falling back to LLVM 18"
+            sudo apt-get install -y --no-install-recommends \
+              clang-18 libclang-18-dev libclc-18-dev libllvmspirvlib-18-dev llvm-18-dev
+            echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
           fi
 
       - name: Fetch exact Mesa
@@ -74,6 +73,8 @@ jobs:
             -Dbuildtype=release
 
           ninja -C build-host install
+          mkdir -p /tmp/host-tools/bin
+          find build-host -maxdepth 5 -type f -executable \( -name mesa_clc -o -name panfrost_compile \) -exec cp -vn {} /tmp/host-tools/bin/ \;
           ls -la /tmp/host-tools/bin
 
       - name: Configure Android arm64 Meson cross-file
